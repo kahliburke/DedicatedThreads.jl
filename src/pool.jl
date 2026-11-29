@@ -22,9 +22,15 @@ With `qos` (macOS), each thread is in that quality-of-service class while it bel
 (see [`qos!`](@ref)): `:interactive` or `:initiated` for work someone waits on, kept on the
 performance cores. It returns to the class it had when the pool closes. A thread that has been under
 real-time scheduling takes no class; whether each took it is [`qos_granted`](@ref).
+
+With `dedicated = false` the pool has no threads of its own: its tasks run as ordinary Julia tasks, still the
+pool's (so their `spawn`s come back to it, and `close` waits for them), with no real-time scheduling or class.
+That is the default while a package is being precompiled (see [`generating_output`](@ref)), where threads made at
+runtime cannot be: so a precompile workload can build and run what makes pools.
 """
 mutable struct DedicatedPool
     const name::Symbol
+    const dedicated::Bool
     const realtime::Union{Nothing,Realtime}
     const qos::Union{Nothing,Symbol}
     # Whether each worker's real-time request was granted, set as the worker joins.
@@ -57,13 +63,14 @@ mutable struct DedicatedPool
     root_scope::Scope
 
     function DedicatedPool(n::Integer; name::Symbol = default_pool_name(), realtime::Union{Nothing,Realtime} = nothing,
-                           qos::Union{Nothing,Symbol} = nothing)
+                           qos::Union{Nothing,Symbol} = nothing, dedicated::Bool = !generating_output())
         n >= 1 || throw(ArgumentError("a thread pool needs at least one thread, got $n"))
         qos === nothing || haskey(QOS_CLASSES, qos) ||
             throw(ArgumentError("a quality-of-service class is one of $(join(keys(QOS_CLASSES), ", ")), got $qos"))
-        pool = new(name, realtime, qos, fill(false, n), fill(false, n), fill(:unspecified, n), Channel{Nothing}(n), Worker[], Threads.SpinLock(), Task[], 0,
-                   Worker[], 0, OPEN, Threads.Event(), Channel{Nothing}(n), Threads.Event())
+        pool = new(name, dedicated, realtime, qos, fill(false, n), fill(false, n), fill(:unspecified, n), Channel{Nothing}(n), Worker[],
+                   Threads.SpinLock(), Task[], 0, Worker[], 0, OPEN, Threads.Event(), Channel{Nothing}(n), Threads.Event())
         pool.root_scope = Scope(nothing, CURRENT_POOL => pool)
+        dedicated || return pool
         append!(pool.workers, acquire_workers(Int(n)))
         for (index, w) in enumerate(pool.workers)
             @atomic w.pool = pool
@@ -85,6 +92,14 @@ function DedicatedPool(f, n::Integer; kwargs...)
         close(pool)
     end
 end
+
+"""
+    generating_output() -> Bool
+
+Whether this process is precompiling a package (or otherwise writing out compiled code): where a pool is made
+without threads of its own unless asked (see [`DedicatedPool`](@ref)).
+"""
+generating_output() = ccall(:jl_generating_output, Cint, ()) != 0
 
 const POOL_COUNTER = Threads.Atomic{Int}(0)
 default_pool_name() = Symbol("pool", Threads.atomic_add!(POOL_COUNTER, 1) + 1)
@@ -154,13 +169,16 @@ function submit!(pool::DedicatedPool, task::Task)
             :closed
         else
             @atomic pool.outstanding += 1
-            push!(pool.queue, task)
-            @atomic pool.queued = length(pool.queue)
-            isempty(pool.idle) ? nothing : pop!(pool.idle)
+            pool.dedicated ? (push!(pool.queue, task); @atomic(pool.queued = length(pool.queue)); isempty(pool.idle) ? nothing : pop!(pool.idle)) :
+                             :julia
         end
     end
     w === :closed && throw(InvalidStateException("thread pool $(pool.name) is closed", :closed))
-    w === nothing || notify(w.wake)
+    if w === :julia                                          # a pool without threads: on Julia's own
+        task.sticky = false; schedule(task)
+    else
+        w === nothing || notify(w.wake)
+    end
     return task
 end
 
@@ -278,7 +296,7 @@ function Base.close(pool::DedicatedPool)
         parked
     end
     foreach(w -> notify(w.wake), idle)
-    for _ in pool.workers
+    for _ in pool.workers                                    # (none for a pool without threads)
         take!(pool.released)
     end
     notify(pool.closed)
@@ -310,6 +328,6 @@ threadids(pool::DedicatedPool) = [@atomic(w.tid) for w in pool.workers]
 function Base.show(io::IO, pool::DedicatedPool)
     state = lowercase(string(@atomic pool.state))
     queued = @lock pool.lock length(pool.queue)
-    print(io, "DedicatedPool(:", pool.name, ", ", length(pool.workers), " threads, ", state,
+    print(io, "DedicatedPool(:", pool.name, ", ", pool.dedicated ? "$(length(pool.workers)) threads" : "on Julia's threads", ", ", state,
           ", ", queued, " queued)")
 end

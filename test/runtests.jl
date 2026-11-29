@@ -291,6 +291,38 @@ builtin_threads() =Threads.nthreads(:interactive) + Threads.nthreads(:default)
         end
     end
 
+    @testset "a pool without threads of its own runs its tasks on Julia's" begin
+        DedicatedPool(2; name = :hosted, dedicated = false) do pool
+            @test Threads.nthreads(pool) == 0 && isempty(threadids(pool)) && !generating_output()
+            @test sprint(show, pool) == "DedicatedPool(:hosted, on Julia's threads, open, 0 queued)"
+            @test fetch(spawn(() -> (current_pool() === pool, fetch(spawn(() -> current_pool() === pool))), pool)) == (true, true)
+            @test_throws TaskFailedException fetch(spawn(() -> error("boom"), pool))
+            done = Threads.Atomic{Bool}(false); spawn(() -> (sleep(0.05); done[] = true), pool)
+            close(pool); @test done[] && !isopen(pool)                   # closing waits for what it runs
+        end
+    end
+
+    @testset "a package precompiling makes a pool and runs it, on Julia's threads" begin
+        dir = mktempdir(); pkg = joinpath(dir, "PoolWorkload"); mkpath(joinpath(pkg, "src"))
+        write(joinpath(pkg, "Project.toml"), """
+            name = "PoolWorkload"
+            uuid = "5b3d2a9e-6c1f-4f0e-9a51-1d2c3b4a5f60"
+            [deps]
+            DedicatedThreads = "9d6577c3-9664-4440-a53f-cec765ebc045"
+            """)
+        write(joinpath(pkg, "src", "PoolWorkload.jl"), """
+            module PoolWorkload
+            using DedicatedThreads
+            const RAN = DedicatedPool(1) do pool
+                fetch(spawn(() -> (generating_output(), pool.dedicated, current_pool() === pool), pool))
+            end
+            end
+            """)
+        code = "push!(LOAD_PATH, $(repr(dir))); using PoolWorkload; print(PoolWorkload.RAN)"
+        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`
+        @test read(pipeline(cmd; stderr = devnull), String) == "(true, false, true)"
+    end
+
     @testset "process exits with live pools" begin
         code = """
             using DedicatedThreads
