@@ -21,18 +21,36 @@ const FUTEX_WAIT, FUTEX_WAKE, FUTEX_PRIVATE_FLAG = Cint(0), Cint(1), Cint(128)
 const SYS_FUTEX = Sys.ARCH === :x86_64 ? Clong(202) : Clong(98)        # aarch64
 
 """
+    waits_among_tasks() -> Bool
+
+Whether a wait here yields to Julia's other tasks rather than parking the thread in the OS: while a package
+is precompiling, or on a pool without threads of its own. There the task that would wake it may run on
+this same thread (a precompile has one), so parking the thread would wait for good.
+"""
+waits_among_tasks() = generating_output() || ((pool = current_pool()) !== nothing && !pool.dedicated)
+
+"""
     wait_on_address(p::Ptr{UInt32}, expected::UInt32; timeout = Inf, shared = false) -> Symbol
 
 Park the calling thread while the word at `p` holds `expected`. Returns `:changed` when the word
 differs (on entry, or after [`wake_address`](@ref)), or `:timeout` after `timeout` seconds. Wakeups
 can be spurious, so callers re-check the word. The caller keeps the memory alive.
 
-The thread is parked in a GC-safe call: a garbage collection does not wait for it.
+The thread is parked in a GC-safe call: a garbage collection does not wait for it. While a package
+is precompiling, or on a pool without threads of its own (see [`DedicatedPool`](@ref)), the task yields
+to Julia's other tasks until the word changes instead (see [`waits_among_tasks`](@ref)).
 """
 function wait_on_address(p::Ptr{UInt32}, expected::UInt32; timeout::Real = Inf, shared::Bool = false)
     unsafe_load(p, :acquire) == expected || return :changed
     tns = isfinite(timeout) ? max(round(UInt64, timeout * 1e9), UInt64(1)) : UInt64(0)
-    if HAS_OS_SYNC[]
+    if waits_among_tasks()
+        deadline = isfinite(timeout) ? time_ns() + tns : typemax(UInt64)
+        while unsafe_load(p, :acquire) == expected
+            time_ns() >= deadline && return :timeout
+            yield()
+        end
+        return :changed
+    elseif HAS_OS_SYNC[]
         flags = UInt32(shared ? 1 : 0)
         r = isfinite(timeout) ?
             @ccall(gc_safe = true, os_sync_wait_on_address_with_timeout(p::Ptr{UInt32}, UInt64(expected)::UInt64, 4::Csize_t,

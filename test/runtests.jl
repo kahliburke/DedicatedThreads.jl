@@ -323,6 +323,28 @@ builtin_threads() =Threads.nthreads(:interactive) + Threads.nthreads(:default)
         @test read(pipeline(cmd; stderr = devnull), String) == "(true, false, true)"
     end
 
+    @testset "a task of a pool without threads waits among Julia's tasks, woken by another on the one thread" begin
+        code = """
+            using DedicatedThreads
+            w = [UInt32(0)]
+            r = DedicatedPool(1; dedicated = false) do pool
+                GC.@preserve w begin
+                    p = pointer(w)
+                    waiter = spawn(() -> wait_on_address(p, UInt32(0)), pool)
+                    waker = spawn(() -> (yield(); unsafe_store!(p, UInt32(1), :release); wake_address(p)), pool)
+                    woke = fetch(waiter)
+                    (woke, fetch(spawn(() -> wait_on_address(p, UInt32(1); timeout = 0.01), pool)))
+                end
+            end
+            print(r)
+            """
+        out = IOBuffer()
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1 --project=$(Base.active_project()) -e $code`
+        proc = run(pipeline(cmd; stdout = out, stderr = devnull); wait = false)
+        timedwait(() -> process_exited(proc), 60.0) === :ok || kill(proc, Base.SIGKILL)
+        @test String(take!(out)) == "(:changed, :timeout)"
+    end
+
     @testset "process exits with live pools" begin
         code = """
             using DedicatedThreads
