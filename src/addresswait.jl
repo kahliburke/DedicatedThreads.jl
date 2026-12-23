@@ -27,7 +27,21 @@ Whether a wait here yields to Julia's other tasks rather than parking the thread
 is precompiling, or on a pool without threads of its own. There the task that would wake it may run on
 this same thread (a precompile has one), so parking the thread would wait for good.
 """
-waits_among_tasks() = generating_output() || ((pool = current_pool()) !== nothing && !pool.dedicated)
+waits_among_tasks() = generating_output() || ((pool = task_pool()) !== nothing && !pool.dedicated)
+
+"""
+    task_pool()
+
+The pool the calling task runs on: read from the task itself where a pool runs it (allocating nothing, so a pool's
+threads can wait here as often as they like without making garbage), else from the scope (see [`current_pool`](@ref)).
+"""
+function task_pool()
+    t = current_task()
+    if isdefined(t, :code)                                      # (the root task has none)
+        c = t.code; c isa PoolJob && return c.pool
+    end
+    return current_pool()
+end
 
 """
     wait_on_address(p::Ptr{UInt32}, expected::UInt32; timeout = Inf, shared = false) -> Symbol

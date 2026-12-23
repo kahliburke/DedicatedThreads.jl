@@ -73,6 +73,20 @@ end
     end
 end
 
+@testset "a pool's thread waits on an address allocating nothing" begin
+    v = zeros(UInt32, 1)
+    GC.@preserve v begin
+        p = pointer(v)
+        DedicatedPool(1) do pool
+            t = spawn(pool) do
+                wait_on_address(p, UInt32(0); timeout = 1e-4)          # (compiled first)
+                minimum(@allocated(wait_on_address(p, UInt32(0); timeout = 1e-4)) for _ in 1:20)
+            end
+            @test fetch(t) == 0
+        end
+    end
+end
+
 @testset "a parked thread doesn't hold up a collection" begin
     v = zeros(UInt32, 1)
     GC.@preserve v begin
